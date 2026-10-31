@@ -225,6 +225,24 @@ function utils.is_player_alive(player)
 	return false
 end
 
+--- Checks if an ObjectRef is a valid human player in creative mode
+---@param player ObjectRef Target entity to test
+---@return boolean is_creative True if player is valid and has creative mode active
+function utils.is_creative_player(player)
+	if not player or not player:is_valid() then return false end
+	if not player:is_player() then return false end
+	local name = player:get_player_name()
+	if not name or name == "" then return false end
+	if core.is_creative_enabled and core.is_creative_enabled(name) then
+		return true
+	end
+	if core.check_player_privs and core.check_player_privs(name, {creative = true}) then
+		return true
+	end
+	return false
+end
+
+
 --- Finds the topmost solid ground surface near a given coordinate
 ---@param pos Vector Position to check
 ---@param max_down? number Maximum distance to search downwards (default: 8)

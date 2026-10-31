@@ -220,6 +220,7 @@ function entity_wrapper.set_target(self, target)
 		self._flee_used = nil
 		self._flee_burst_timer = nil
 		self._flee_channel_timer = nil
+		self._provoked_by = nil
 	end
 	x_mob_core.emit("on_mob_target", self, target, old_target)
 	return true
@@ -307,9 +308,20 @@ function entity_wrapper.handle_core_step(self, dtime, def)
 		self.water_vy = 0
 	end
 
-	-- Invalidate dead or disconnected targets
+	-- Invalidate dead, disconnected, or unprovoked creative targets
 	local is_target_alive = utils.is_player_alive(self.target)
-	if self.target and not is_target_alive then
+	local is_unprovoked_creative = false
+	if self.target and is_target_alive and self.target:is_player() then
+		local check_creative = core.settings:get_bool("x_mob_core.creative_peaceful", true)
+		if check_creative and utils.is_creative_player(self.target) then
+			local pname = self.target:get_player_name()
+			if not (self._provoked_by and self._provoked_by[pname]) then
+				is_unprovoked_creative = true
+			end
+		end
+	end
+
+	if self.target and (not is_target_alive or is_unprovoked_creative) then
 		entity_wrapper.set_target(self, nil)
 		mob_memory.clear_target_memory(self)
 		if self.path_state then
@@ -573,6 +585,7 @@ function entity_wrapper.register_mob(name, def)
 
 		self.state = "idle"
 		self.target = nil
+		self._provoked_by = nil
 		self.is_dead = false
 		self.scan_timer = 0
 		self.action_timer = 0

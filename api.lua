@@ -1219,6 +1219,14 @@ function x_mob_core.is_player_alive(target)
 	return x_mob_core.utils.is_player_alive(target)
 end
 
+---Checks if an ObjectRef is a valid human player in creative mode.
+---@param target ObjectRef Target entity or player ObjectRef
+---@return boolean is_creative True if player is valid and has creative mode active
+function x_mob_core.is_creative_player(target)
+	return x_mob_core.utils.is_creative_player(target)
+end
+
+
 ---Finds the topmost solid ground surface near a given coordinate.
 ---@param pos Vector Position to check
 ---@param max_down? number Maximum distance to search downwards (default: 8)

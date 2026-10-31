@@ -22,6 +22,13 @@ function coordination.rally_followers(leader_self, target)
 			local ent = obj:get_luaentity()
 			if ent and ent.state ~= "fleeing" and ent.state ~= "dying" then
 				ent.target = target
+				if target:is_player() then
+					local pname = target:get_player_name()
+					if pname and pname ~= "" and leader_self._provoked_by and leader_self._provoked_by[pname] then
+						ent._provoked_by = ent._provoked_by or {}
+						ent._provoked_by[pname] = true
+					end
+				end
 				if ent.state == "idle" or ent.state == "walk" or ent.state == "regrouping" then
 					ent.state = "combat"
 				end
@@ -66,6 +73,13 @@ function coordination.broadcast_threat(self, target, radius, max_allies)
 				if is_pack_mate or is_same_kind or is_allied then
 					if not ent.target or not ent.target:is_valid() then
 						ent.target = target
+						if target:is_player() then
+							local pname = target:get_player_name()
+							if pname and pname ~= "" and self._provoked_by and self._provoked_by[pname] then
+								ent._provoked_by = ent._provoked_by or {}
+								ent._provoked_by[pname] = true
+							end
+						end
 						if ent.state == "idle" or ent.state == "walk" or ent.state == "regrouping" then
 							ent.state = "combat"
 						end

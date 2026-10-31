@@ -153,6 +153,13 @@ function combat_handler.handle_punch(self, puncher, time_from_last_punch, tool_c
 
 	-- Target assignment & threat recording for living player puncher
 	if puncher and utils.is_player_alive(puncher) then
+		if puncher:is_player() then
+			local pname = puncher:get_player_name()
+			if pname and pname ~= "" then
+				self._provoked_by = self._provoked_by or {}
+				self._provoked_by[pname] = true
+			end
+		end
 		if self.target ~= puncher then
 			local old_target = self.target
 			self.target = puncher
@@ -190,6 +197,13 @@ function combat_handler.handle_punch(self, puncher, time_from_last_punch, tool_c
 					local s_ent = leader:get_luaentity()
 					if s_ent and not s_ent.is_dead and not s_ent.target then
 						s_ent.target = puncher
+						if puncher:is_player() then
+							local pname = puncher:get_player_name()
+							if pname and pname ~= "" then
+								s_ent._provoked_by = s_ent._provoked_by or {}
+								s_ent._provoked_by[pname] = true
+							end
+						end
 					end
 				end
 			elseif (def.swarm and def.swarm.enabled ~= false) or (def.shoal and def.shoal.enabled ~= false) then

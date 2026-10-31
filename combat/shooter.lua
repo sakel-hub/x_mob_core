@@ -86,6 +86,19 @@ function shooter.is_valid_target(source_or_proj, obj, options)
 				return false
 			end
 		end
+		local check_creative = core.settings:get_bool("x_mob_core.creative_peaceful", true)
+		if check_creative and utils.is_creative_player(obj) then
+			local s_ent = nil
+			if type(source_or_proj) == "table" then
+				s_ent = source_or_proj
+			elseif shooter_obj and shooter_obj.get_luaentity then
+				s_ent = shooter_obj:get_luaentity()
+			end
+			local is_provoked = s_ent and s_ent._provoked_by and s_ent._provoked_by[obj:get_player_name()]
+			if not is_provoked then
+				return false
+			end
+		end
 		return true
 	end
 

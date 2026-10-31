@@ -28,6 +28,7 @@ local airborne_accel_scratch = {x = 0, y = -9.81, z = 0}
 
 -- Localized subsystem delegations for high-frequency inner loops
 local is_valid_living_player = utils.is_player_alive
+local is_creative_player = utils.is_creative_player
 local check_line_of_sight = utils.line_of_sight
 local get_pursuit_state = locomotion.get_pursuit_state
 local safe_get_yaw = locomotion.safe_get_yaw
@@ -425,6 +426,7 @@ function mob_ai.update_navigation(self, dtime)
 		self.path_state._glos_reason_cached = nil
 		if is_pursuing and self.lost_sight_timer > 8.0 then
 			self.target = nil
+			self._provoked_by = nil
 			mob_memory.clear_target_memory(self)
 			self.lost_sight_timer = 0
 			if self.path_state then
@@ -1082,23 +1084,34 @@ function mob_ai.scan_for_player(self, scan_radius, eye_height)
 	local nearest_player = nil
 
 	local players = core.get_connected_players()
+	local check_creative = core.settings:get_bool("x_mob_core.creative_peaceful", true)
 	for i = 1, #players do
 		local p = players[i]
 		if is_valid_living_player(p) then
-			local unreachable = self.memory and mob_memory.is_target_unreachable(self, p)
-			if not unreachable then
-				local ppos = p:get_pos()
-				if ppos then
-					local dist = vector.distance(pos, ppos)
-					local effective_max = max_dist
-					if x_mob_core.has_status_effect(p, "pheromone_mark") then
-						effective_max = max_dist * 2.5
-					end
-					if dist <= effective_max and dist < nearest_dist then
-						local player_eye = {x = ppos.x, y = ppos.y + 1.5, z = ppos.z}
-						if check_line_of_sight(eye_pos, player_eye) then
-							nearest_dist = dist
-							nearest_player = p
+			local skip_player = false
+			if check_creative and is_creative_player(p) then
+				local pname = p:get_player_name()
+				if not (self._provoked_by and self._provoked_by[pname]) then
+					skip_player = true
+				end
+			end
+
+			if not skip_player then
+				local unreachable = self.memory and mob_memory.is_target_unreachable(self, p)
+				if not unreachable then
+					local ppos = p:get_pos()
+					if ppos then
+						local dist = vector.distance(pos, ppos)
+						local effective_max = max_dist
+						if x_mob_core.has_status_effect(p, "pheromone_mark") then
+							effective_max = max_dist * 2.5
+						end
+						if dist <= effective_max and dist < nearest_dist then
+							local player_eye = {x = ppos.x, y = ppos.y + 1.5, z = ppos.z}
+							if check_line_of_sight(eye_pos, player_eye) then
+								nearest_dist = dist
+								nearest_player = p
+							end
 						end
 					end
 				end

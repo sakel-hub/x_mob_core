@@ -22,3 +22,7 @@ x_mob_core_enable_hud_vignettes (Enable HUD Status Vignettes) bool true
 
 # Safe radius in nodes around static_spawnpoint where mobs will not spawn (0 to disable)
 x_mob_spawn_protect_radius (Safe Spawn Hub Radius) int 32 0 256
+
+# When true, mobs will not naturally target players in creative mode unless attacked first.
+x_mob_core.creative_peaceful (Creative Mode Neutrality) bool true
+
