@@ -475,47 +475,74 @@ function squad.relink_follower(self, search_radius)
 
 	local radius = search_radius or 32.0
 	local nearby = core.get_objects_inside_radius(pos, radius)
+	local best_obj = nil
+	local best_ent = nil
+	local best_dist_sq = math.huge
+
 	for i = 1, #nearby do
 		local obj = nearby[i]
 		if obj ~= self.object and not obj:is_player() and utils.is_player_alive(obj) then
 			local ent = obj:get_luaentity()
-			if ent and (not self.pack_id or not ent.pack_id or ent.pack_id == self.pack_id) then
-				local is_leader = (ent.pack_role == "leader") or
-					(ent.pack_role ~= "member" and (
-						(self.pack_leader_type and ent.name == self.pack_leader_type) or
-						(not self.pack_leader_type and ent.name == self.name and ent.pack_role == "leader")
-					))
+			local same_pack = (self.pack_id ~= nil and ent ~= nil and ent.pack_id ~= nil and ent.pack_id == self.pack_id)
+			if ent and (same_pack or not self.pack_id or not ent.pack_id) then
+				local is_leader = false
+				if same_pack then
+					is_leader = (ent.pack_role == "leader")
+				elseif ent.pack_role ~= "member" then
+					if self.pack_leader_type then
+						is_leader = matches_follower_type(self.pack_leader_type, ent.name)
+					elseif ent.pack_follower_type then
+						is_leader = (ent.pack_role == "leader") and matches_follower_type(ent.pack_follower_type, self.name)
+					else
+						is_leader = (ent.name == self.name and ent.pack_role == "leader")
+					end
+				end
 				if is_leader then
-					local leader_max = ent.pack_max_followers
-					local has_space = true
-					if leader_max then
-						local cur_count = squad.clean_followers(ent)
-						local is_already_member = false
-						if ent.pack_followers then
-							for f_idx = 1, #ent.pack_followers do
-								if ent.pack_followers[f_idx] == self.object then
-									is_already_member = true
-									break
+					local lpos = obj:get_pos()
+					if lpos then
+						local dx = lpos.x - pos.x
+						local dy = lpos.y - pos.y
+						local dz = lpos.z - pos.z
+						local d_sq = dx * dx + dy * dy + dz * dz
+						if d_sq < best_dist_sq then
+							local leader_max = ent.pack_max_followers
+							local has_space = true
+							if leader_max then
+								local cur_count = squad.clean_followers(ent)
+								local is_already_member = false
+								if ent.pack_followers then
+									for f_idx = 1, #ent.pack_followers do
+										if ent.pack_followers[f_idx] == self.object then
+											is_already_member = true
+											break
+										end
+									end
+								end
+								if not is_already_member and cur_count >= leader_max then
+									has_space = false
 								end
 							end
-						end
-						if not is_already_member and cur_count >= leader_max then
-							has_space = false
-						end
-					end
-					if has_space and squad.add_follower(ent, self.object) then
-						self.leader_obj = obj
-						if ent.pack_id then
-							self.pack_id = ent.pack_id
-							if self.saved_data then
-								self.saved_data.pack_id = ent.pack_id
+							if has_space then
+								best_dist_sq = d_sq
+								best_obj = obj
+								best_ent = ent
 							end
 						end
-						return true
 					end
 				end
 			end
 		end
+	end
+
+	if best_obj and best_ent and squad.add_follower(best_ent, self.object) then
+		self.leader_obj = best_obj
+		if best_ent.pack_id then
+			self.pack_id = best_ent.pack_id
+			if self.saved_data then
+				self.saved_data.pack_id = best_ent.pack_id
+			end
+		end
+		return true
 	end
 	return false
 end

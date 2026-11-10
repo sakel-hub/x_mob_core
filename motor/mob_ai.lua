@@ -224,7 +224,7 @@ function mob_ai.update_navigation(self, dtime)
 			local cur_vel = self.object:get_velocity() or airborne_vel_scratch
 			local cur_vy = (cur_vel and cur_vel.y) or 0
 			local is_kb = (self._knockback_timer and self._knockback_timer > 0)
-			if is_kb or math.abs(cur_vy) > 0.6 then
+			if is_kb or cur_vy < -4.5 or cur_vy > 2.5 then
 				safe_set_acceleration(self.object, airborne_accel_scratch)
 				local drag = math.max(0.0, 1.0 - 1.2 * dtime)
 				local new_vx = (cur_vel.x or 0) * drag
@@ -236,14 +236,7 @@ function mob_ai.update_navigation(self, dtime)
 
 				local h_sq = new_vx * new_vx + new_vz * new_vz
 				if h_sq > 0.04 then
-					local flight_yaw = core.dir_to_yaw(airborne_vel_scratch)
-					if flight_yaw then
-						safe_set_yaw(self.object, flight_yaw)
-						self._cur_rot = self._cur_rot or {x = 0, y = 0, z = 0}
-						self._cur_rot.x = 0
-						self._cur_rot.y = flight_yaw
-						self._cur_rot.z = 0
-					end
+					locomotion.apply_smooth_yaw(self, core.dir_to_yaw(airborne_vel_scratch), dtime)
 				end
 
 				if not self._nav_result then
@@ -1161,12 +1154,19 @@ end
 ---@param idle_anim? string Custom idle animation name (default: "idle")
 ---@return LocomotionStatus|nil nav Navigation state
 function mob_ai.step_wander_or_idle(self, dtime, walk_anim, idle_anim)
-	-- Pack follower leash check: if separated from leader, tether wander origin or trigger regroup
+	-- Pack follower leash check: tether wander origin inside regroup threshold or trigger regroup
 	if self.pack_role == "member" or (self.pack and self.pack.role == "member") then
 		local coordination = x_mob_core.pack.coordination
 		local _, s_pos, s_dist = coordination.check_leash(self)
 		if s_pos then
-			if s_dist > 8.0 then
+			local regroup_trigger = math.max((self.pack_regroup_distance or 4.0) * 2.0, 8.0)
+			self._effective_wander_radius = math.min(self.wander_radius or 12.0, regroup_trigger - 2.0)
+			if s_dist > regroup_trigger then
+				if self.wander_state then
+					self.wander_state.is_moving = false
+					self.wander_state.deflections = 0
+					self.wander_state.timer = 1.5 + math.random() * 2.0
+				end
 				self.state = "regrouping"
 				if coordination.step_regroup(self, dtime, walk_anim) then
 					return
@@ -1174,6 +1174,8 @@ function mob_ai.step_wander_or_idle(self, dtime, walk_anim, idle_anim)
 			elseif self.wander_state then
 				self.wander_state.origin = {x = s_pos.x, y = s_pos.y, z = s_pos.z}
 			end
+		else
+			self._effective_wander_radius = nil
 		end
 	end
 

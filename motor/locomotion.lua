@@ -237,10 +237,11 @@ end
 ---@param self MobEntity Mob entity instance
 ---@param current_pos Vector Current world position
 ---@param dtime number Delta time
+---@param include_objects? boolean When true, also treats horizontal entity collisions as obstacles
 ---@return boolean is_colliding Whether the mob is colliding with a wall
 ---@return Vector|nil wall_normal Estimated normal pointing away from the wall
 ---@return Vector|nil node_pos Position of collided node if known
-function locomotion.has_wall_collision(self, current_pos, dtime)
+function locomotion.has_wall_collision(self, current_pos, dtime, include_objects)
 	local mr = self._moveresult or self.moveresult
 	if mr and mr.collides and mr.collisions then
 		local nx, nz = 0, 0
@@ -248,19 +249,38 @@ function locomotion.has_wall_collision(self, current_pos, dtime)
 		local found = false
 		for i = 1, #mr.collisions do
 			local c = mr.collisions[i]
-			if c.type == "node" and (c.axis == "x" or c.axis == "z") then
-				if c.node_pos then
-					doors.try_open_door_at_pos(c.node_pos, self.abilities, self.object)
-					if not hit_node_pos then
-						hit_node_pos = c.node_pos
+			if c.axis == "x" or c.axis == "z" then
+				if c.type == "node" then
+					if c.node_pos then
+						doors.try_open_door_at_pos(c.node_pos, self.abilities, self.object)
+						if not hit_node_pos then
+							hit_node_pos = c.node_pos
+						end
 					end
+					if c.axis == "x" then
+						nx = nx + ((c.old_velocity and c.old_velocity.x > 0) and -1 or 1)
+					else
+						nz = nz + ((c.old_velocity and c.old_velocity.z > 0) and -1 or 1)
+					end
+					found = true
+				elseif include_objects and c.type == "object" then
+					local obj = c.object
+					local opos = obj and obj:is_valid() and obj:get_pos()
+					if opos then
+						local odx = current_pos.x - opos.x
+						local odz = current_pos.z - opos.z
+						local od_len = math.sqrt(odx * odx + odz * odz)
+						if od_len > 0.001 then
+							nx = nx + (odx / od_len)
+							nz = nz + (odz / od_len)
+						end
+					elseif c.axis == "x" then
+						nx = nx + ((c.old_velocity and c.old_velocity.x > 0) and -1 or 1)
+					else
+						nz = nz + ((c.old_velocity and c.old_velocity.z > 0) and -1 or 1)
+					end
+					found = true
 				end
-				if c.axis == "x" then
-					nx = nx + ((c.old_velocity and c.old_velocity.x > 0) and -1 or 1)
-				else
-					nz = nz + ((c.old_velocity and c.old_velocity.z > 0) and -1 or 1)
-				end
-				found = true
 			end
 		end
 		if found then
@@ -618,6 +638,39 @@ function locomotion.handle_mob_movement(self, dtime, current_pos, next_waypoint)
 	mob_memory.record_trail_step(self, current_pos, dtime)
 end
 
+local scratch_wander_dir = {x = 0, y = 0, z = 0}
+local scratch_look_pos = {x = 0, y = 0, z = 0}
+local scratch_blocked_pos = {x = 0, y = 0, z = 0}
+local origin_angle_offsets = {0.0, 0.45, -0.45, 0.95, -0.95}
+
+--- Evaluates a horizontal wander or flee heading across both the immediate step and a slope-adjusted
+--- lookahead step so gentle 1-block hills and terraces do not trigger false cliff rejections.
+---@param pos Vector Current mob position
+---@param dir_x number Unit horizontal X component
+---@param dir_z number Unit horizontal Z component
+---@param abilities? MobAbilities Movement capabilities and dimensions
+---@return boolean is_safe True if immediate step and lookahead are safe
+---@return string? reason Rejection reason if unsafe
+local function is_heading_safe_with_lookahead(pos, dir_x, dir_z, abilities)
+	scratch_wander_dir.x = dir_x
+	scratch_wander_dir.y = 0
+	scratch_wander_dir.z = dir_z
+	local step_ok, step_reason, next_foot_y = safety.is_step_safe(pos, scratch_wander_dir, abilities)
+	if not step_ok then
+		return false, step_reason
+	end
+	local look_y_offset = (abilities and abilities.y_min ~= nil) and (-0.5 - abilities.y_min) or 0.0
+	scratch_look_pos.x = pos.x + dir_x * 1.25
+	scratch_look_pos.y = (not (abilities and abilities.is_floating) and next_foot_y)
+		and (next_foot_y + look_y_offset) or pos.y
+	scratch_look_pos.z = pos.z + dir_z * 1.25
+	local look_ok, look_reason = safety.is_step_safe(scratch_look_pos, scratch_wander_dir, abilities)
+	if not look_ok and (look_reason == "water" or look_reason == "cliff" or look_reason == "hazard") then
+		return false, look_reason
+	end
+	return true, nil
+end
+
 --- Updates autonomous local wandering and idling when mob is not pursuing a target
 ---@param self MobEntity Entity instance
 ---@param dtime number Step delta time
@@ -773,35 +826,57 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 			end
 
 			if not chosen_yaw then
-				local wander_radius = self.wander_radius or 12.0
-				local dist_from_origin = vector.distance(
-					{x = current_pos.x, y = 0, z = current_pos.z},
-					{x = ws.origin.x, y = 0, z = ws.origin.z}
-				)
+				local wander_radius = self._effective_wander_radius or self.wander_radius or 12.0
+				local odx = current_pos.x - ws.origin.x
+				local odz = current_pos.z - ws.origin.z
+				local dist_from_origin = math.sqrt(odx * odx + odz * odz)
 
 				if dist_from_origin > wander_radius then
 					local to_origin = vector.direction(current_pos, ws.origin)
-					chosen_yaw = core.dir_to_yaw(to_origin) + (math.random() - 0.5) * 0.8
+					local base_yaw = core.dir_to_yaw(to_origin)
+					local jitter = (math.random() - 0.5) * 0.35
+					local best_score = -9999.0
+					local best_yaw = base_yaw + jitter
+					for i = 1, #origin_angle_offsets do
+						local test_yaw = base_yaw + origin_angle_offsets[i] + jitter
+						local t_dx = -math.sin(test_yaw)
+						local t_dz = math.cos(test_yaw)
+						scratch_wander_dir.x = t_dx
+						scratch_wander_dir.y = 0
+						scratch_wander_dir.z = t_dz
+						local score = mob_memory.evaluate_heading_bias(self, scratch_wander_dir, current_pos)
+							- math.abs(origin_angle_offsets[i]) * 2.0
+						if not self.is_floating and not on_wall_or_ceiling then
+							if not is_heading_safe_with_lookahead(current_pos, t_dx, t_dz, wander_abilities) then
+								score = score - 100.0
+							end
+						end
+						if score > best_score then
+							best_score = score
+							best_yaw = test_yaw
+						end
+					end
+					chosen_yaw = best_yaw
 				else
 					local best_score = -9999.0
 					local best_yaw = math.random() * math.pi * 2
+					local soft_tether = dist_from_origin > (wander_radius * 0.55) and dist_from_origin > 0.001
+					local pull_x = soft_tether and ((ws.origin.x - current_pos.x) / dist_from_origin) or 0.0
+					local pull_z = soft_tether and ((ws.origin.z - current_pos.z) / dist_from_origin) or 0.0
 					for _ = 1, 6 do
 						local test_yaw = math.random() * math.pi * 2
-						local t_dir = {x = -math.sin(test_yaw), y = 0, z = math.cos(test_yaw)}
-						local score = mob_memory.evaluate_heading_bias(self, t_dir, current_pos)
+						local t_dx = -math.sin(test_yaw)
+						local t_dz = math.cos(test_yaw)
+						scratch_wander_dir.x = t_dx
+						scratch_wander_dir.y = 0
+						scratch_wander_dir.z = t_dz
+						local score = mob_memory.evaluate_heading_bias(self, scratch_wander_dir, current_pos)
+						if soft_tether then
+							score = score + (pull_x * t_dx + pull_z * t_dz) * 1.5
+						end
 						if not self.is_floating and not on_wall_or_ceiling then
-							if not safety.is_step_safe(current_pos, t_dir, wander_abilities) then
+							if not is_heading_safe_with_lookahead(current_pos, t_dx, t_dz, wander_abilities) then
 								score = score - 100.0
-							else
-								local test_look = {
-									x = current_pos.x + t_dir.x * 1.25,
-									y = current_pos.y,
-									z = current_pos.z + t_dir.z * 1.25,
-								}
-								local look_ok, l_reason = safety.is_step_safe(test_look, t_dir, wander_abilities)
-								if not look_ok and (l_reason == "water" or l_reason == "cliff" or l_reason == "hazard") then
-									score = score - 80.0
-								end
 							end
 						end
 						if score > best_score then
@@ -818,18 +893,7 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 
 			local safe = true
 			if not self.is_floating and not on_wall_or_ceiling then
-				safe = safety.is_step_safe(current_pos, {x = dir_x, y = 0, z = dir_z}, wander_abilities)
-				if safe then
-					local look_pos = {
-						x = current_pos.x + dir_x * 1.25,
-						y = current_pos.y,
-						z = current_pos.z + dir_z * 1.25,
-					}
-					local look_safe, look_reason = safety.is_step_safe(look_pos, {x = dir_x, y = 0, z = dir_z}, wander_abilities)
-					if not look_safe and (look_reason == "water" or look_reason == "cliff" or look_reason == "hazard") then
-						safe = false
-					end
-				end
+				safe = is_heading_safe_with_lookahead(current_pos, dir_x, dir_z, wander_abilities)
 			end
 
 			if safe then
@@ -838,10 +902,16 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 				ws.timer = 2.0 + math.random() * 2.5
 				ws.yaw = chosen_yaw
 				ws.dir = {x = dir_x, y = 0, z = dir_z}
+				ws.seg_start_x = current_pos.x
+				ws.seg_start_z = current_pos.z
+				ws.seg_time = 0.0
+				ws.leg_start_x = current_pos.x
+				ws.leg_start_z = current_pos.z
 				self._wall_stuck_timer = 0.0
 				self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
 			else
-				ws.timer = 0.5 + math.random() * 0.8
+				ws.stuck_strikes = math.min((ws.stuck_strikes or 0) + 1, 4)
+				ws.timer = 1.0 + ws.stuck_strikes * 0.5 + math.random() * 1.0
 				return {moving = false, speed = 0, has_los = false}
 			end
 		else
@@ -849,9 +919,19 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 		end
 	end
 
+	ws.seg_time = (ws.seg_time or 0.0) + dtime
+	if ws.leg_start_x and ws.leg_start_z then
+		local ldx = current_pos.x - ws.leg_start_x
+		local ldz = current_pos.z - ws.leg_start_z
+		if (ldx * ldx + ldz * ldz) >= 1.0 then
+			ws.stuck_strikes = 0
+		end
+	end
+
 	if ws.timer <= 0 then
 		ws.is_moving = false
 		ws.deflections = 0
+		ws.yaw = locomotion.safe_get_yaw(self.object)
 		ws.timer = 2.0 + math.random() * 3.0
 		self._wall_stuck_timer = 0.0
 		self._last_nav_pos = nil
@@ -860,31 +940,35 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 	end
 
 	if not self.is_floating and not on_wall_or_ceiling and not in_liquid then
-		local is_wall_colliding, wall_norm = locomotion.has_wall_collision(self, current_pos, dtime)
+		local is_wall_colliding, wall_norm = locomotion.has_wall_collision(self, current_pos, dtime, true)
 		if is_wall_colliding and wall_norm and (wall_norm.x ~= 0 or wall_norm.z ~= 0) then
 			local into_wall = ws.dir.x * wall_norm.x + ws.dir.z * wall_norm.z
 			if into_wall >= -0.05 then
 				is_wall_colliding = false
 			end
 		end
-		local unsafe_step = not safety.is_step_safe(current_pos, ws.dir, wander_abilities)
-		if not unsafe_step then
-			local look_pos = {
-				x = current_pos.x + ws.dir.x * 1.25,
-				y = current_pos.y,
-				z = current_pos.z + ws.dir.z * 1.25,
-			}
-			local look_safe, look_reason = safety.is_step_safe(look_pos, ws.dir, wander_abilities)
-			if not look_safe and (look_reason == "water" or look_reason == "cliff" or look_reason == "hazard") then
-				unsafe_step = true
-			end
-		end
+		local unsafe_step = not is_heading_safe_with_lookahead(
+			current_pos, ws.dir.x, ws.dir.z, wander_abilities
+		)
 
 		if unsafe_step or is_wall_colliding then
-			if (ws.deflections or 0) >= 2 then
+			local sdx = current_pos.x - (ws.seg_start_x or current_pos.x)
+			local sdz = current_pos.z - (ws.seg_start_z or current_pos.z)
+			local seg_disp_sq = sdx * sdx + sdz * sdz
+			local seg_time = ws.seg_time or 0.0
+			local stalled_after_deflect = (ws.deflections or 0) >= 1 and (seg_disp_sq < 0.16 or seg_time < 0.35)
+			local repeat_immediate_stall = (ws.stuck_strikes or 0) >= 1 and seg_disp_sq < 0.04 and seg_time < 0.25
+
+			if (ws.deflections or 0) >= 2 or stalled_after_deflect or repeat_immediate_stall then
+				scratch_blocked_pos.x = current_pos.x + ws.dir.x * 1.2
+				scratch_blocked_pos.y = current_pos.y
+				scratch_blocked_pos.z = current_pos.z + ws.dir.z * 1.2
+				mob_memory.record_blocked_spot(self, scratch_blocked_pos, 6.0)
+				ws.stuck_strikes = math.min((ws.stuck_strikes or 0) + 1, 4)
 				ws.is_moving = false
 				ws.deflections = 0
-				ws.timer = 0.8 + math.random() * 0.8
+				ws.yaw = locomotion.safe_get_yaw(self.object)
+				ws.timer = 1.8 + ws.stuck_strikes * 0.7 + math.random() * 1.4
 				self._wall_stuck_timer = 0.0
 				self._last_nav_pos = nil
 				self.object:set_velocity({x = 0, y = y_vel, z = 0})
@@ -917,31 +1001,36 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 			local deflected = false
 			for c_idx = 1, #cand_dirs do
 				local cand = cand_dirs[c_idx]
-				if safety.is_step_safe(current_pos, cand, wander_abilities) then
-					local cand_look = {
-						x = current_pos.x + cand.x * 1.25,
-						y = current_pos.y,
-						z = current_pos.z + cand.z * 1.25,
-					}
-					local c_look_safe, c_reason = safety.is_step_safe(cand_look, cand, wander_abilities)
-					if c_look_safe or (c_reason ~= "water" and c_reason ~= "cliff" and c_reason ~= "hazard") then
-						ws.dir = cand
-						ws.yaw = core.dir_to_yaw(cand)
-						ws.deflections = (ws.deflections or 0) + 1
-						ws.timer = math.min(math.max(ws.timer, 0.8), 2.0)
-						ws.is_moving = true
-						self._wall_stuck_timer = 0.0
-						self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
-						deflected = true
-						break
-					end
+				if is_heading_safe_with_lookahead(current_pos, cand.x, cand.z, wander_abilities) then
+					scratch_blocked_pos.x = current_pos.x + ws.dir.x * 1.2
+					scratch_blocked_pos.y = current_pos.y
+					scratch_blocked_pos.z = current_pos.z + ws.dir.z * 1.2
+					mob_memory.record_blocked_spot(self, scratch_blocked_pos, 5.0)
+					ws.dir = cand
+					ws.yaw = core.dir_to_yaw(cand)
+					ws.deflections = (ws.deflections or 0) + 1
+					ws.seg_start_x = current_pos.x
+					ws.seg_start_z = current_pos.z
+					ws.seg_time = 0.0
+					ws.timer = math.min(math.max(ws.timer, 0.8), 2.0)
+					ws.is_moving = true
+					self._wall_stuck_timer = 0.0
+					self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
+					deflected = true
+					break
 				end
 			end
 
 			if not deflected then
+				scratch_blocked_pos.x = current_pos.x + ws.dir.x * 1.2
+				scratch_blocked_pos.y = current_pos.y
+				scratch_blocked_pos.z = current_pos.z + ws.dir.z * 1.2
+				mob_memory.record_blocked_spot(self, scratch_blocked_pos, 6.0)
+				ws.stuck_strikes = math.min((ws.stuck_strikes or 0) + 1, 4)
 				ws.is_moving = false
 				ws.deflections = 0
-				ws.timer = 0.6 + math.random() * 0.6
+				ws.yaw = locomotion.safe_get_yaw(self.object)
+				ws.timer = 1.6 + ws.stuck_strikes * 0.6 + math.random() * 1.2
 				self._wall_stuck_timer = 0.0
 				self._last_nav_pos = nil
 				self.object:set_velocity({x = 0, y = y_vel, z = 0})
@@ -1242,15 +1331,16 @@ function locomotion.handle_mob_fleeing(self, dtime, current_pos, on_wall_or_ceil
 
 		local is_wall_hit, f_wall_norm = locomotion.has_wall_collision(self, current_pos, dtime)
 		local is_stagnant = ((self._flee_stagnant_timer or 0) > 0.3) or is_wall_hit
-		local step_direct = safety.is_step_safe(current_pos, self._flee_dir, flee_abilities)
+		local step_direct, _, flee_next_foot_y = safety.is_step_safe(current_pos, self._flee_dir, flee_abilities)
+		local flee_y_offset = (flee_abilities and flee_abilities.y_min ~= nil)
+			and (-0.5 - flee_abilities.y_min) or 0.0
 
 		if step_direct then
-			local look_pos = {
-				x = current_pos.x + self._flee_dir.x * 1.25,
-				y = current_pos.y,
-				z = current_pos.z + self._flee_dir.z * 1.25,
-			}
-			local look_safe, look_reason = safety.is_step_safe(look_pos, self._flee_dir, flee_abilities)
+			scratch_look_pos.x = current_pos.x + self._flee_dir.x * 1.25
+			scratch_look_pos.y = (not (flee_abilities and flee_abilities.is_floating) and flee_next_foot_y)
+				and (flee_next_foot_y + flee_y_offset) or current_pos.y
+			scratch_look_pos.z = current_pos.z + self._flee_dir.z * 1.25
+			local look_safe, look_reason = safety.is_step_safe(scratch_look_pos, self._flee_dir, flee_abilities)
 			if not look_safe and (look_reason == "cliff" or look_reason == "water" or look_reason == "hazard") then
 				step_direct = false
 			end
@@ -1307,17 +1397,17 @@ function locomotion.handle_mob_fleeing(self, dtime, current_pos, on_wall_or_ceil
 
 			for i = 1, #cands do
 				local cand = cands[i]
-				if safety.is_step_safe(current_pos, cand, flee_abilities) then
+				local cand_ok, _, cand_foot_y = safety.is_step_safe(current_pos, cand, flee_abilities)
+				if cand_ok then
 					local dot_threat = cand.x * tx + cand.z * tz
 					local dot_cur = cand.x * self._flee_dir.x + cand.z * self._flee_dir.z
 					local score = dot_threat * 3.0 + dot_cur * 0.8
 
-					local cand_look = {
-						x = current_pos.x + cand.x * 1.25,
-						y = current_pos.y,
-						z = current_pos.z + cand.z * 1.25,
-					}
-					local cand_look_safe, c_reason = safety.is_step_safe(cand_look, cand, flee_abilities)
+					scratch_look_pos.x = current_pos.x + cand.x * 1.25
+					scratch_look_pos.y = (not (flee_abilities and flee_abilities.is_floating) and cand_foot_y)
+						and (cand_foot_y + flee_y_offset) or current_pos.y
+					scratch_look_pos.z = current_pos.z + cand.z * 1.25
+					local cand_look_safe, c_reason = safety.is_step_safe(scratch_look_pos, cand, flee_abilities)
 					if cand_look_safe then
 						score = score + 2.5
 					elseif c_reason == "water" or c_reason == "hazard" or c_reason == "cliff" then

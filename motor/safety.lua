@@ -256,17 +256,156 @@ function safety.check_in_liquid(pos, abilities, mob_height)
 	return in_liquid, is_submerged, surface_y, target_vy
 end
 
+local scratch_npos = {x = 0, y = 0, z = 0}
+
+--- Checks whether a node name represents a >1-node collision barrier (fences, walls, panes, bars)
+---@param node_name string Registered node technical name
+---@return boolean is_tall
+local function is_tall_barrier(node_name)
+	return core.get_item_group(node_name, "fence") > 0 or
+		core.get_item_group(node_name, "wall") > 0 or
+		core.get_item_group(node_name, "pane") > 0 or
+		core.get_item_group(node_name, "iron_bars") > 0 or
+		(node_name:find("fence") ~= nil) or
+		(node_name:find("wall") ~= nil) or
+		(node_name:find("bars") ~= nil)
+end
+
+--- Resolves the integer air node containing a mob's feet and the supporting ground node Y beneath it,
+--- accounting for collisionbox vertical offset and floating-point physics settlement on .5 boundaries.
+---@param pos Vector Mob world position
+---@param abilities? MobAbilities Optional movement abilities carrying y_min
+---@return integer foot_y Air node Y containing the mob's feet
+---@return integer ground_y Supporting ground node Y directly below foot_y
+function safety.resolve_foot_and_ground_y(pos, abilities)
+	local foot_y
+	if abilities and abilities.y_min ~= nil then
+		foot_y = math.floor(pos.y + abilities.y_min + 0.55)
+	else
+		foot_y = math.floor(pos.y + 0.55)
+	end
+
+	local cx = math.floor(pos.x + 0.5)
+	local cz = math.floor(pos.z + 0.5)
+
+	scratch_npos.x = cx
+	scratch_npos.y = foot_y
+	scratch_npos.z = cz
+	local node_at_foot = node_cache.get_node(scratch_npos)
+	local def_at_foot = core.registered_nodes[node_at_foot.name]
+	if def_at_foot and def_at_foot.walkable and not doors.is_openable_door(node_at_foot.name, abilities) then
+		scratch_npos.y = foot_y + 1
+		local node_above = node_cache.get_node(scratch_npos)
+		local def_above = core.registered_nodes[node_above.name]
+		if not (def_above and def_above.walkable) then
+			foot_y = foot_y + 1
+		end
+	end
+
+	local current_ground_y = foot_y - 1
+	scratch_npos.x = cx
+	scratch_npos.y = current_ground_y
+	scratch_npos.z = cz
+	local node_under = node_cache.get_node(scratch_npos)
+	local def_under = core.registered_nodes[node_under.name]
+	if not (def_under and def_under.walkable) then
+		scratch_npos.y = current_ground_y - 1
+		local node_under2 = node_cache.get_node(scratch_npos)
+		local def_under2 = core.registered_nodes[node_under2.name]
+		if def_under2 and def_under2.walkable then
+			current_ground_y = current_ground_y - 1
+			foot_y = foot_y - 1
+		end
+	end
+
+	return foot_y, current_ground_y
+end
+
+--- Verifies vertical headroom and wide-body lateral shoulder clearance for a ground step.
+---@param pos Vector Mob origin position
+---@param dx number Unit horizontal X direction
+---@param dz number Unit horizontal Z direction
+---@param step_dist number Forward probe distance
+---@param target_x integer Center target node X
+---@param target_z integer Center target node Z
+---@param landing_foot_y integer Resolved integer foot node Y after taking the step
+---@param abilities? MobAbilities Mob movement abilities and dimensions
+---@return boolean clear True if headroom and lateral shoulders are unobstructed
+---@return string? reason Rejection reason ("headroom" or "wall")
+local function check_clearance_and_shoulders(
+	pos, dx, dz, step_dist, target_x, target_z, landing_foot_y, abilities
+)
+	if abilities and abilities.can_crawl then
+		return true
+	end
+
+	local req_h = math.min(4, math.max(2, math.ceil((abilities and abilities.mob_height) or 1.8)))
+	scratch_npos.x = target_x
+	scratch_npos.z = target_z
+	for h_off = 1, req_h - 1 do
+		scratch_npos.y = landing_foot_y + h_off
+		local h_node = node_cache.get_node(scratch_npos)
+		if h_node.name ~= "ignore" then
+			local h_def = core.registered_nodes[h_node.name]
+			if h_def and h_def.walkable and not doors.is_openable_door(h_node.name, abilities) then
+				return false, "headroom"
+			end
+		end
+	end
+
+	local hw = abilities and abilities.half_width
+	if hw and hw > 0.48 then
+		local shoulder = math.min(0.85, hw - 0.12)
+		local px = -dz
+		local pz = dx
+		local cx_f = pos.x + dx * step_dist
+		local cz_f = pos.z + dz * step_dist
+
+		for side = -1, 1, 2 do
+			local sx = math.floor(cx_f + px * shoulder * side + 0.5)
+			local sz = math.floor(cz_f + pz * shoulder * side + 0.5)
+			if sx ~= target_x or sz ~= target_z then
+				scratch_npos.x = sx
+				scratch_npos.y = landing_foot_y
+				scratch_npos.z = sz
+				local s_foot = node_cache.get_node(scratch_npos)
+				local s_foot_def = core.registered_nodes[s_foot.name]
+				if s_foot_def and s_foot_def.walkable and not doors.is_openable_door(s_foot.name, abilities) then
+					if is_tall_barrier(s_foot.name) then
+						return false, "wall"
+					end
+				end
+
+				for h_off = 1, req_h - 1 do
+					scratch_npos.y = landing_foot_y + h_off
+					local s_head = node_cache.get_node(scratch_npos)
+					if s_head.name ~= "ignore" then
+						local s_head_def = core.registered_nodes[s_head.name]
+						if s_head_def and s_head_def.walkable and
+						   not doors.is_openable_door(s_head.name, abilities) then
+							return false, "wall"
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return true
+end
+
 --- Checks whether a step in the given horizontal direction is safe for a ground mob:
 --- - Detects cliffs (drops >= 3 blocks)
 --- - Detects un-swimmable liquid (water, river water)
 --- - Detects damaging hazard nodes (lava, fire)
---- - Verifies 1-node step-up or direct ground footstep
+--- - Verifies 1-node step-up or direct ground footstep, headroom, and wide-body shoulders
 ---@param pos Vector Mob position
 ---@param move_dir Vector Horizontal direction vector {x, y, z}
----@param abilities? MobAbilities Mob abilities (can_swim, can_climb, can_crawl)
+---@param abilities? MobAbilities Mob abilities (can_swim, can_climb, can_crawl, y_min, half_width, mob_height)
 ---@param max_drop? number Maximum safe drop height (default 2)
 ---@return boolean is_safe True if the step is physically safe to take
 ---@return string? reason Rejection reason if not safe ("wall", "cliff", "hazard", "water", "headroom")
+---@return integer? landing_foot_y Resolved integer foot node Y after completing the step
 function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 	local dlen = math.sqrt((move_dir.x or 0) * (move_dir.x or 0) + (move_dir.z or 0) * (move_dir.z or 0))
 	if dlen < 1e-4 then
@@ -281,10 +420,12 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 	local target_x = math.floor(pos.x + dx * step_dist + 0.5)
 	local target_z = math.floor(pos.z + dz * step_dist + 0.5)
 
-	local foot_y = math.floor(pos.y + 0.5)
-
 	if abilities and abilities.is_floating then
-		local f_node = node_cache.get_node({x = target_x, y = foot_y, z = target_z})
+		local float_foot_y = math.floor(pos.y + 0.5)
+		scratch_npos.x = target_x
+		scratch_npos.y = float_foot_y
+		scratch_npos.z = target_z
+		local f_node = node_cache.get_node(scratch_npos)
 		local f_def = core.registered_nodes[f_node.name]
 		if f_def and f_def.walkable then
 			return false, "wall"
@@ -299,7 +440,8 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 			end
 		end
 
-		local h_node = node_cache.get_node({x = target_x, y = foot_y + 1, z = target_z})
+		scratch_npos.y = float_foot_y + 1
+		local h_node = node_cache.get_node(scratch_npos)
 		local h_def = core.registered_nodes[h_node.name]
 		if h_def and h_def.walkable then
 			return false, "wall"
@@ -312,7 +454,8 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 		-- Floating mobs hover above ground or water. If they disallow water or cannot swim,
 		-- inspect downwards to detect water surfaces and hazards under their flight path.
 		for dy = 1, 3 do
-			local sub_node = node_cache.get_node({x = target_x, y = foot_y - dy, z = target_z})
+			scratch_npos.y = float_foot_y - dy
+			local sub_node = node_cache.get_node(scratch_npos)
 			local sub_def = core.registered_nodes[sub_node.name]
 			if sub_def then
 				if sub_def.damage_per_second and sub_def.damage_per_second > 0 then
@@ -328,60 +471,32 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 			end
 		end
 
-		return true
+		return true, nil, float_foot_y
 	end
 
-	local current_ground_y = foot_y - 1
+	local foot_y, current_ground_y = safety.resolve_foot_and_ground_y(pos, abilities)
 
-	local node_under = node_cache.get_node({
-		x = math.floor(pos.x + 0.5),
-		y = current_ground_y,
-		z = math.floor(pos.z + 0.5),
-	})
-	local def_under = core.registered_nodes[node_under.name]
-	if not (def_under and def_under.walkable) then
-		local node_under2 = node_cache.get_node({
-			x = math.floor(pos.x + 0.5),
-			y = current_ground_y - 1,
-			z = math.floor(pos.z + 0.5),
-		})
-		local def_under2 = core.registered_nodes[node_under2.name]
-		if def_under2 and def_under2.walkable then
-			current_ground_y = current_ground_y - 1
-			foot_y = foot_y - 1
-		end
-	end
-
-	-- Check 1: Step-Up (+1 block)
-	local node_step_up_ground = node_cache.get_node({x = target_x, y = foot_y, z = target_z})
+	-- Step-up (+1 block) evaluation
+	scratch_npos.x = target_x
+	scratch_npos.y = foot_y
+	scratch_npos.z = target_z
+	local node_step_up_ground = node_cache.get_node(scratch_npos)
 	local def_sug = core.registered_nodes[node_step_up_ground.name]
 	local sug_openable = doors.is_openable_door(node_step_up_ground.name, abilities)
 	if def_sug and def_sug.walkable and not sug_openable then
-		local is_tall = (core.get_item_group(node_step_up_ground.name, "fence") or 0) > 0 or
-			(core.get_item_group(node_step_up_ground.name, "wall") or 0) > 0 or
-			(core.get_item_group(node_step_up_ground.name, "pane") or 0) > 0 or
-			(core.get_item_group(node_step_up_ground.name, "iron_bars") or 0) > 0 or
-			(node_step_up_ground.name:find("fence") ~= nil) or
-			(node_step_up_ground.name:find("wall") ~= nil) or
-			(node_step_up_ground.name:find("bars") ~= nil)
-		if is_tall and not (abilities and abilities.can_crawl) then
+		if is_tall_barrier(node_step_up_ground.name) and not (abilities and abilities.can_crawl) then
 			return false, "wall"
 		end
 
-		local node_head1 = node_cache.get_node({x = target_x, y = foot_y + 1, z = target_z})
+		scratch_npos.y = foot_y + 1
+		local node_head1 = node_cache.get_node(scratch_npos)
 		local def_h1 = core.registered_nodes[node_head1.name]
-		local node_head2 = node_cache.get_node({x = target_x, y = foot_y + 2, z = target_z})
-		local def_h2 = core.registered_nodes[node_head2.name]
 
 		if def_h1 and def_h1.walkable and not doors.is_openable_door(node_head1.name, abilities) then
 			if abilities and abilities.can_crawl then
-				return true
+				return true, nil, foot_y + 1
 			end
 			return false, "wall"
-		end
-		if def_h2 and def_h2.walkable and not (abilities and abilities.can_crawl) and
-		   not doors.is_openable_door(node_head2.name, abilities) then
-			return false, "headroom"
 		end
 		if (def_h1 and def_h1.damage_per_second and def_h1.damage_per_second > 0) then
 			return false, "hazard"
@@ -390,22 +505,31 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 		   (not (abilities and abilities.can_swim) or (abilities and abilities.disallow_water))) then
 			return false, "water"
 		end
-		return true
+
+		local clear_ok, clear_reason = check_clearance_and_shoulders(
+			pos, dx, dz, step_dist, target_x, target_z, foot_y + 1, abilities
+		)
+		if not clear_ok then
+			return false, clear_reason
+		end
+		return true, nil, foot_y + 1
 	end
 
-	-- Check 2: Level Walk
-	local node_foot = node_cache.get_node({x = target_x, y = foot_y, z = target_z})
-	local def_foot = core.registered_nodes[node_foot.name]
+	-- Level walk evaluation
+	local def_foot = def_sug
 
 	if def_foot and def_foot.walkable then
 		if abilities and abilities.can_crawl then
-			local node_head1 = node_cache.get_node({x = target_x, y = foot_y + 1, z = target_z})
+			scratch_npos.x = target_x
+			scratch_npos.y = foot_y + 1
+			scratch_npos.z = target_z
+			local node_head1 = node_cache.get_node(scratch_npos)
 			local def_h1 = core.registered_nodes[node_head1.name]
 			if def_h1 and def_h1.liquidtype and def_h1.liquidtype ~= "none" and
 			   (not (abilities and abilities.can_swim) or (abilities and abilities.disallow_water)) then
 				return false, "water"
 			end
-			return true
+			return true, nil, foot_y
 		end
 	end
 
@@ -422,14 +546,17 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 	end
 
 	if abilities and abilities.can_climb then
-		if def_foot and def_foot.climbable then return true end
+		if def_foot and def_foot.climbable then return true, nil, foot_y end
 	end
 
-	local node_ground = node_cache.get_node({x = target_x, y = current_ground_y, z = target_z})
+	scratch_npos.x = target_x
+	scratch_npos.y = current_ground_y
+	scratch_npos.z = target_z
+	local node_ground = node_cache.get_node(scratch_npos)
 	local def_ground = core.registered_nodes[node_ground.name]
 
 	if abilities and abilities.can_climb then
-		if def_ground and def_ground.climbable then return true end
+		if def_ground and def_ground.climbable then return true, nil, foot_y end
 	end
 
 	if def_ground and def_ground.liquidtype and def_ground.liquidtype ~= "none" then
@@ -453,23 +580,28 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 	)
 	local can_traverse_ground = is_solid_walkable or is_swimmable_water
 	if can_traverse_ground then
-		local node_head = node_cache.get_node({x = target_x, y = foot_y + 1, z = target_z})
-		local def_head = core.registered_nodes[node_head.name]
-		if def_head and def_head.walkable and not (abilities and abilities.can_crawl) and
-		   not doors.is_openable_door(node_head.name, abilities) then
-			return false, "headroom"
+		local clear_ok, clear_reason = check_clearance_and_shoulders(
+			pos, dx, dz, step_dist, target_x, target_z, foot_y, abilities
+		)
+		if not clear_ok then
+			return false, clear_reason
 		end
-		return true
+		return true, nil, foot_y
 	end
 
-	-- Check 3: Drop-Down
+	-- Drop-down evaluation across safe drop range
 	for drop = 1, max_d do
 		local drop_ground_y = current_ground_y - drop
 		local drop_foot_y = drop_ground_y + 1
 
-		local n_dg = node_cache.get_node({x = target_x, y = drop_ground_y, z = target_z})
+		scratch_npos.x = target_x
+		scratch_npos.y = drop_ground_y
+		scratch_npos.z = target_z
+		local n_dg = node_cache.get_node(scratch_npos)
 		local def_dg = core.registered_nodes[n_dg.name]
-		local n_df = node_cache.get_node({x = target_x, y = drop_foot_y, z = target_z})
+
+		scratch_npos.y = drop_foot_y
+		local n_df = node_cache.get_node(scratch_npos)
 		local def_df = core.registered_nodes[n_df.name]
 
 		if (def_df and def_df.damage_per_second and def_df.damage_per_second > 0) or
@@ -489,7 +621,13 @@ function safety.is_step_safe(pos, move_dir, abilities, max_drop)
 				(def_df and def_df.liquidtype and def_df.liquidtype ~= "none")
 			))
 		if can_drop_onto then
-			return true
+			local clear_ok, clear_reason = check_clearance_and_shoulders(
+				pos, dx, dz, step_dist, target_x, target_z, drop_foot_y, abilities
+			)
+			if not clear_ok then
+				return false, clear_reason
+			end
+			return true, nil, drop_foot_y
 		end
 	end
 
@@ -509,28 +647,34 @@ function safety.check_ground_line_of_sight(pos, target_pos, abilities)
 	local flat_dist = math.sqrt(dx * dx + dz * dz)
 
 	if flat_dist <= 1.5 then
-		return safety.is_step_safe(pos, {x = dx, y = 0, z = dz}, abilities)
+		local ok, reason = safety.is_step_safe(pos, {x = dx, y = 0, z = dz}, abilities)
+		return ok, reason
 	end
 
 	local dir_x = dx / flat_dist
 	local dir_z = dz / flat_dist
 
-	local step_size = 1.8
-	local num_steps = math.min(12, math.floor(flat_dist / step_size))
+	local step_size = 1.4
+	local num_steps = math.min(16, math.floor(flat_dist / step_size))
+	local max_d = (abilities and abilities.can_crawl) and 3 or 2
+	local req_h = math.min(4, math.max(2, math.ceil((abilities and abilities.mob_height) or 1.8)))
 
-	local prev_ground_y = math.floor(pos.y + 0.5) - 1
+	local _, prev_ground_y = safety.resolve_foot_and_ground_y(pos, abilities)
 	for i = 1, num_steps do
 		local sample_dist = i * step_size
 		local sx = math.floor(pos.x + dir_x * sample_dist + 0.5)
 		local sz = math.floor(pos.z + dir_z * sample_dist + 0.5)
 
-		local t = sample_dist / flat_dist
-		local interp_y = math.floor(pos.y + (target_pos.y - pos.y) * t + 0.2)
+		local top_scan_y = prev_ground_y + 1
+		local bot_scan_y = prev_ground_y - max_d
 
 		local found_ground = false
 		local ground_y = nil
-		for cy = interp_y + 1, interp_y - 2, -1 do
-			local node = node_cache.get_node({x = sx, y = cy, z = sz})
+		scratch_npos.x = sx
+		scratch_npos.z = sz
+		for cy = top_scan_y, bot_scan_y, -1 do
+			scratch_npos.y = cy
+			local node = node_cache.get_node(scratch_npos)
 			local def = core.registered_nodes[node.name]
 			if def then
 				if def.damage_per_second and def.damage_per_second > 0 then
@@ -547,6 +691,14 @@ function safety.check_ground_line_of_sight(pos, target_pos, abilities)
 					(abilities and abilities.can_swim and not (abilities and abilities.disallow_water) and
 					 def.liquidtype and def.liquidtype ~= "none")
 				if is_valid_medium then
+					if cy == top_scan_y and def.walkable and not (abilities and abilities.can_crawl) then
+						scratch_npos.y = cy + 1
+						local above_top = node_cache.get_node(scratch_npos)
+						local above_def = core.registered_nodes[above_top.name]
+						if above_def and above_def.walkable and not doors.is_openable_door(above_top.name, abilities) then
+							return false, "wall"
+						end
+					end
 					found_ground = true
 					ground_y = cy
 					break
@@ -559,7 +711,10 @@ function safety.check_ground_line_of_sight(pos, target_pos, abilities)
 		end
 
 		if not (abilities and (abilities.can_crawl or abilities.is_floating)) then
-			local cur_node = ground_y and node_cache.get_node({x = sx, y = ground_y, z = sz})
+			scratch_npos.x = sx
+			scratch_npos.y = ground_y
+			scratch_npos.z = sz
+			local cur_node = ground_y and node_cache.get_node(scratch_npos)
 			local cur_def = cur_node and core.registered_nodes[cur_node.name]
 			local is_climbing_step = abilities and abilities.can_climb and cur_def and cur_def.climbable
 			if not is_climbing_step and ground_y and prev_ground_y and (ground_y - prev_ground_y) > 1.25 then
@@ -567,16 +722,22 @@ function safety.check_ground_line_of_sight(pos, target_pos, abilities)
 			end
 
 			if ground_y then
-				local torso_node = node_cache.get_node({x = sx, y = ground_y + 1, z = sz})
+				scratch_npos.y = ground_y + 1
+				local torso_node = node_cache.get_node(scratch_npos)
 				local torso_def = core.registered_nodes[torso_node.name]
 				if torso_def and torso_def.walkable and not doors.is_openable_door(torso_node.name, abilities) then
 					return false, "wall"
 				end
 
-				local head_node = node_cache.get_node({x = sx, y = ground_y + 2, z = sz})
-				local head_def = core.registered_nodes[head_node.name]
-				if head_def and head_def.walkable and not doors.is_openable_door(head_node.name, abilities) then
-					return false, "headroom"
+				for h_off = 2, req_h do
+					scratch_npos.y = ground_y + h_off
+					local head_node = node_cache.get_node(scratch_npos)
+					if head_node.name ~= "ignore" then
+						local head_def = core.registered_nodes[head_node.name]
+						if head_def and head_def.walkable and not doors.is_openable_door(head_node.name, abilities) then
+							return false, "headroom"
+						end
+					end
 				end
 			end
 		end
@@ -601,6 +762,28 @@ function safety.init_abilities(self, def)
 			is_calculating = false,
 		}
 	end
+
+	local cbox = self.collisionbox
+		or (self.initial_properties and self.initial_properties.collisionbox)
+		or (def.initial_properties and def.initial_properties.collisionbox)
+		or def.collisionbox
+	local y_min = (cbox and cbox[2] ~= nil) and cbox[2] or -0.5
+	local hw = self.half_width or def.half_width
+	if not hw and cbox then
+		local rx = math.max(math.abs(cbox[1] or 0.4), math.abs(cbox[4] or 0.4))
+		local rz = math.max(math.abs(cbox[3] or 0.4), math.abs(cbox[6] or 0.4))
+		hw = math.max(rx, rz)
+	end
+	hw = hw or 0.4
+	local mh = self.mob_height or def.mob_height
+	if not mh and cbox and cbox[5] ~= nil and cbox[2] ~= nil then
+		mh = math.max(0.5, cbox[5] - cbox[2])
+	end
+	mh = mh or 1.8
+
+	self._foot_y_offset = y_min
+	self.half_width = hw
+	self.mob_height = self.mob_height or mh
 
 	if not self._inherent_abilities then
 		local doors_val = false
@@ -638,6 +821,9 @@ function safety.init_abilities(self, def)
 			can_swim = swim_val == true,
 			can_crawl = crawl_val == true,
 			is_floating = is_flt == true,
+			y_min = y_min,
+			half_width = hw,
+			mob_height = mh,
 		}
 	end
 
@@ -651,9 +837,15 @@ function safety.init_abilities(self, def)
 			can_crawl = self._inherent_abilities.can_crawl == true,
 			is_floating = self._inherent_abilities.is_floating == true,
 			disallow_water = not is_aquatic and not is_airborne,
+			y_min = y_min,
+			half_width = hw,
+			mob_height = mh,
 		}
+	else
+		if self.abilities.y_min == nil then self.abilities.y_min = y_min end
+		if self.abilities.half_width == nil then self.abilities.half_width = hw end
+		if self.abilities.mob_height == nil then self.abilities.mob_height = mh end
 	end
-	self.half_width = self.half_width or def.half_width or 0.4
 end
 
 return safety

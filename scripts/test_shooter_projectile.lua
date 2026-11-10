@@ -28,6 +28,10 @@ _G.core = {
 	end,
 	after = function(_delay, func) func() end,
 	sound_play = function() end,
+	settings = {
+		get_bool = function(_self, _key, default) return default end,
+		get = function(_self, _key) return nil end,
+	},
 }
 
 _G.vector = {

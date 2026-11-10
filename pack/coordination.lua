@@ -145,15 +145,33 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 	local regroup_dist = self.pack_regroup_distance or 4.0
 	local s_ent = leader:get_luaentity()
 
-	-- If reached regroup distance, transition to idle or acquire leader's target
+	-- If reached regroup distance, transition to idle, clear stale wander motion, or acquire leader's target
 	if d_leader <= regroup_dist then
 		self.state = "idle"
+		self._regroup_tangent = nil
+		self._regroup_tangent_timer = nil
 		if self.path_state then
 			self.path_state.waypoints = nil
 			self.path_state.index = 1
 		end
+		if self.wander_state then
+			local cur_yaw = x_mob_core.motor.locomotion.safe_get_yaw(self.object)
+			self.wander_state.is_moving = false
+			self.wander_state.deflections = 0
+			self.wander_state.yaw = cur_yaw
+			if self.wander_state.dir then
+				self.wander_state.dir.x = -math.sin(cur_yaw)
+				self.wander_state.dir.y = 0
+				self.wander_state.dir.z = math.cos(cur_yaw)
+			end
+			self.wander_state.origin = {x = l_pos.x, y = l_pos.y, z = l_pos.z}
+			self.wander_state.timer = 1.5 + math.random() * 2.5
+		end
 		if s_ent and s_ent.target and utils.is_player_alive(s_ent.target) then
 			self.target = s_ent.target
+		else
+			x_mob_core.motor.locomotion.halt_horizontal_velocity(self)
+			x_mob_core.animator.play(self.object, "idle", {speed = 1.0, loop = true})
 		end
 		return false
 	end
@@ -161,6 +179,8 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 	-- If within 6 nodes and leader has active target, switch to combat
 	if s_ent and s_ent.target and utils.is_player_alive(s_ent.target) and d_leader <= (regroup_dist + 2.0) then
 		self.state = "idle"
+		self._regroup_tangent = nil
+		self._regroup_tangent_timer = nil
 		if self.path_state then
 			self.path_state.waypoints = nil
 			self.path_state.index = 1
@@ -220,12 +240,21 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 			abilities.can_crawl = (self.can_crawl == true)
 		end
 
+		if self._regroup_tangent_timer and self._regroup_tangent_timer > 0 then
+			self._regroup_tangent_timer = self._regroup_tangent_timer - dt
+			if self._regroup_tangent_timer <= 0 then
+				self._regroup_tangent = nil
+				self._regroup_tangent_timer = nil
+			end
+		end
+
 		local is_wall_hit, wall_norm = motor.locomotion.has_wall_collision(self, my_pos, dt)
 		motor.doors.check_and_open_forward_doors(my_pos, to_leader, abilities, self.object)
 		local step_ok = motor.safety.is_step_safe(my_pos, to_leader, abilities)
 		local glos_ok = motor.safety.check_ground_line_of_sight(my_pos, l_pos, abilities)
+		local hold_tangent = self._regroup_tangent and self._regroup_tangent_timer and self._regroup_tangent_timer > 0
 
-		if step_ok and glos_ok and not is_wall_hit then
+		if step_ok and glos_ok and not is_wall_hit and not hold_tangent then
 			-- Unobstructed direct line of sight to leader
 			self.object:set_velocity({
 				x = to_leader.x * r_speed,
@@ -246,54 +275,73 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 					if res_wpts and #res_wpts > 0 then
 						self.path_state.waypoints = res_wpts
 						self.path_state.index = 1
+						self._regroup_tangent = nil
+						self._regroup_tangent_timer = nil
 					else
 						self.path_state.waypoints = nil
 					end
 				end, self.mob_height or 1.2)
 			end
 
-			-- Deflect laterally along wall instead of pushing directly into it
-			local cand_dirs
-			if wall_norm and (wall_norm.x ~= 0 or wall_norm.z ~= 0) then
-				local nlen = math.sqrt(wall_norm.x * wall_norm.x + wall_norm.z * wall_norm.z)
-				local nx = wall_norm.x / nlen
-				local nz = wall_norm.z / nlen
-				local t1 = {x = -nz, y = 0, z = nx}
-				local t2 = {x = nz, y = 0, z = -nx}
-				if (to_leader.x * t2.x + to_leader.z * t2.z) > (to_leader.x * t1.x + to_leader.z * t1.z) then
-					t1, t2 = t2, t1
-				end
-				cand_dirs = {
-					t1,
-					t2,
-					{x = nx, y = 0, z = nz},
-				}
-			else
-				cand_dirs = {
-					{x = -to_leader.z, y = 0, z = to_leader.x},
-					{x = to_leader.z, y = 0, z = -to_leader.x},
-					{x = -to_leader.x, y = 0, z = -to_leader.z},
-				}
-			end
-
 			local deflected = false
-			for c_idx = 1, #cand_dirs do
-				local cand = cand_dirs[c_idx]
-				if motor.safety.is_step_safe(my_pos, cand, abilities) then
-					self.object:set_velocity({
-						x = cand.x * (r_speed * 0.75),
-						y = y_v,
-						z = cand.z * (r_speed * 0.75),
-					})
-					local yaw = core.dir_to_yaw(cand)
-					motor.locomotion.apply_smooth_yaw(self, yaw, dt)
-					deflected = true
-					break
+			if hold_tangent and not is_wall_hit and motor.safety.is_step_safe(my_pos, self._regroup_tangent, abilities) then
+				local held = self._regroup_tangent
+				self.object:set_velocity({
+					x = held.x * (r_speed * 0.75),
+					y = y_v,
+					z = held.z * (r_speed * 0.75),
+				})
+				motor.locomotion.apply_smooth_yaw(self, core.dir_to_yaw(held), dt)
+				deflected = true
+			else
+				-- Deflect laterally along wall instead of pushing directly into it
+				local cand_dirs
+				if wall_norm and (wall_norm.x ~= 0 or wall_norm.z ~= 0) then
+					local nlen = math.sqrt(wall_norm.x * wall_norm.x + wall_norm.z * wall_norm.z)
+					local nx = wall_norm.x / nlen
+					local nz = wall_norm.z / nlen
+					local t1 = {x = -nz, y = 0, z = nx}
+					local t2 = {x = nz, y = 0, z = -nx}
+					if (to_leader.x * t2.x + to_leader.z * t2.z) > (to_leader.x * t1.x + to_leader.z * t1.z) then
+						t1, t2 = t2, t1
+					end
+					cand_dirs = {
+						t1,
+						t2,
+						{x = nx, y = 0, z = nz},
+					}
+				else
+					cand_dirs = {
+						{x = -to_leader.z, y = 0, z = to_leader.x},
+						{x = to_leader.z, y = 0, z = -to_leader.x},
+						{x = -to_leader.x, y = 0, z = -to_leader.z},
+					}
+				end
+
+				for c_idx = 1, #cand_dirs do
+					local cand = cand_dirs[c_idx]
+					if motor.safety.is_step_safe(my_pos, cand, abilities) then
+						self._regroup_tangent = cand
+						self._regroup_tangent_timer = 0.45
+						self.object:set_velocity({
+							x = cand.x * (r_speed * 0.75),
+							y = y_v,
+							z = cand.z * (r_speed * 0.75),
+						})
+						local yaw = core.dir_to_yaw(cand)
+						motor.locomotion.apply_smooth_yaw(self, yaw, dt)
+						deflected = true
+						break
+					end
 				end
 			end
 
 			if not deflected then
+				self._regroup_tangent = nil
+				self._regroup_tangent_timer = nil
 				self.object:set_velocity({x = 0, y = y_v, z = 0})
+				x_mob_core.animator.play(self.object, "idle", {speed = 1.0, loop = true})
+				return true
 			end
 		end
 	end

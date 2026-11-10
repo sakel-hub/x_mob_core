@@ -291,6 +291,9 @@
 ---Explicit flag strictly preventing pathfinder from routing through liquid (default: false).
 ---@field disallow_water? boolean
 ---@field can_open_doors? boolean Whether entity opens wooden doors blocking its path (default: false)
+---@field y_min? number Vertical offset from entity origin to bottom of collisionbox (default: -0.5)
+---@field half_width? number Horizontal collision half-width in nodes (default: 0.4)
+---@field mob_height? number Full collision height in nodes (default: 1.8)
 ---@field path_seed? integer Random pseudo-random seed for path jitter and diverse flanking routes (default: 0)
 ---@field flank_slot? integer Multi-agent encirclement slot offsetting destination around target (default: 1)
 

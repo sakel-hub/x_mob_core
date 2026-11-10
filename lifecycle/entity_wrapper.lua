@@ -671,7 +671,8 @@ function entity_wrapper.register_mob(name, def)
 
 		-- Pathfinding state, abilities & orientation
 		safety.init_abilities(self, def)
-		self._cur_rot = {x = 0, y = 0, z = 0}
+		local init_yaw = locomotion.safe_get_yaw(self.object)
+		self._cur_rot = {x = 0, y = init_yaw, z = 0}
 		local swarm_cfg = def.swarm_alert
 		if swarm_cfg == nil and def.pack then
 			swarm_cfg = def.pack.swarm_alert
