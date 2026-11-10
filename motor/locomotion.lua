@@ -70,7 +70,29 @@ end
 ---@param rot Vector
 function locomotion.safe_set_rotation(obj, rot)
 	if obj and obj:is_valid() then
-		obj:set_rotation(rot)
+		if obj.set_rotation then
+			obj:set_rotation(rot)
+		else
+			obj:set_yaw(rot.y)
+		end
+	end
+end
+
+--- Smoothly interpolates horizontal yaw toward target_yaw bounded by max_angular_speed
+---@param self MobEntity Mob entity instance
+---@param target_yaw number Target orientation angle in radians
+---@param dtime number Step delta time
+function locomotion.apply_smooth_yaw(self, target_yaw, dtime)
+	local dt = dtime or 0.05
+	local cur_rot = self._cur_rot or {x = 0, y = locomotion.safe_get_yaw(self.object) or 0, z = 0}
+	local target_rot = {x = 0, y = target_yaw, z = 0}
+	local max_rot_step = (self.max_angular_speed or 4.0) * dt
+	local smoothed_rot = surface.interpolate_rotation(cur_rot, target_rot, math.min(1.0, dt * 6.5), max_rot_step)
+	self._cur_rot = smoothed_rot
+	if math.abs(smoothed_rot.x) + math.abs(smoothed_rot.z) > 0.05 then
+		locomotion.safe_set_rotation(self.object, smoothed_rot)
+	else
+		locomotion.safe_set_yaw(self.object, smoothed_rot.y)
 	end
 end
 
@@ -221,51 +243,71 @@ end
 function locomotion.has_wall_collision(self, current_pos, dtime)
 	local mr = self._moveresult or self.moveresult
 	if mr and mr.collides and mr.collisions then
+		local nx, nz = 0, 0
+		local hit_node_pos = nil
+		local found = false
 		for i = 1, #mr.collisions do
 			local c = mr.collisions[i]
 			if c.type == "node" and (c.axis == "x" or c.axis == "z") then
 				if c.node_pos then
 					doors.try_open_door_at_pos(c.node_pos, self.abilities, self.object)
+					if not hit_node_pos then
+						hit_node_pos = c.node_pos
+					end
 				end
-				local norm = {x = 0, y = 0, z = 0}
 				if c.axis == "x" then
-					norm.x = (c.old_velocity and c.old_velocity.x > 0) and -1 or 1
-				elseif c.axis == "z" then
-					norm.z = (c.old_velocity and c.old_velocity.z > 0) and -1 or 1
+					nx = nx + ((c.old_velocity and c.old_velocity.x > 0) and -1 or 1)
+				else
+					nz = nz + ((c.old_velocity and c.old_velocity.z > 0) and -1 or 1)
 				end
-				return true, norm, c.node_pos
+				found = true
 			end
+		end
+		if found then
+			local nlen = math.sqrt(nx * nx + nz * nz)
+			local norm = nlen > 0.001 and {x = nx / nlen, y = 0, z = nz / nlen} or {x = 0, y = 0, z = 0}
+			self._wall_stuck_timer = 0.0
+			if self._last_nav_pos then
+				self._last_nav_pos.x = current_pos.x
+				self._last_nav_pos.y = current_pos.y
+				self._last_nav_pos.z = current_pos.z
+			end
+			return true, norm, hit_node_pos
 		end
 	end
 
 	if not self._last_nav_pos then
 		self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
 		self._wall_stuck_timer = 0.0
-	else
-		local dx = current_pos.x - self._last_nav_pos.x
-		local dz = current_pos.z - self._last_nav_pos.z
-		local dist_sq = dx * dx + dz * dz
+		return false, nil, nil
+	end
 
-		local vel = self.object and self.object:get_velocity()
-		local commanded_horizontal = vel and (math.abs(vel.x) > 0.3 or math.abs(vel.z) > 0.3)
+	local dx = current_pos.x - self._last_nav_pos.x
+	local dz = current_pos.z - self._last_nav_pos.z
+	local dist_sq = dx * dx + dz * dz
 
-		if commanded_horizontal and dist_sq < 0.015 then
-			self._wall_stuck_timer = (self._wall_stuck_timer or 0) + dtime
-			if self._wall_stuck_timer > 0.3 then
-				local norm = nil
-				if vel and (math.abs(vel.x) > 0.1 or math.abs(vel.z) > 0.1) then
-					norm = {x = (vel.x > 0) and -1 or 1, y = 0, z = (vel.z > 0) and -1 or 1}
-				end
-				return true, norm, nil
-			end
-		else
-			if dist_sq >= 0.04 then
-				self._wall_stuck_timer = 0.0
-			end
-			self._last_nav_pos.x = current_pos.x
-			self._last_nav_pos.y = current_pos.y
-			self._last_nav_pos.z = current_pos.z
-		end
+	local vel = self.object and self.object:get_velocity()
+	local vx = (vel and vel.x) or 0
+	local vz = (vel and vel.z) or 0
+	local horiz_speed = math.sqrt(vx * vx + vz * vz)
+
+	if horiz_speed <= 0.3 or dist_sq >= 0.04 then
+		self._wall_stuck_timer = 0.0
+		self._last_nav_pos.x = current_pos.x
+		self._last_nav_pos.y = current_pos.y
+		self._last_nav_pos.z = current_pos.z
+		return false, nil, nil
+	end
+
+	self._wall_stuck_timer = (self._wall_stuck_timer or 0) + dtime
+	local stuck_limit = math.max(0.35, 0.36 / horiz_speed)
+	if self._wall_stuck_timer > stuck_limit then
+		self._wall_stuck_timer = 0.0
+		self._last_nav_pos.x = current_pos.x
+		self._last_nav_pos.y = current_pos.y
+		self._last_nav_pos.z = current_pos.z
+		local norm = {x = -vx / horiz_speed, y = 0, z = -vz / horiz_speed}
+		return true, norm, nil
 	end
 
 	return false, nil, nil
@@ -703,11 +745,13 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 					local to_shore = vector.direction(current_pos, shore_pos)
 					chosen_yaw = core.dir_to_yaw(to_shore)
 					ws.is_moving = true
+					ws.deflections = 0
 					ws.timer = 2.0 + math.random() * 1.0
 					ws.yaw = chosen_yaw
 					ws.dir = {x = -math.sin(chosen_yaw), y = 0, z = math.cos(chosen_yaw)}
-					locomotion.safe_set_yaw(self.object, chosen_yaw)
-					self._cur_rot = {x = 0, y = chosen_yaw, z = 0}
+					self._wall_stuck_timer = 0.0
+					self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
+					locomotion.apply_smooth_yaw(self, chosen_yaw, dtime)
 
 					local d_sq = (current_pos.x - shore_pos.x)^2 + (current_pos.z - shore_pos.z)^2
 					local shore_y_vel = y_vel
@@ -790,10 +834,12 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 
 			if safe then
 				ws.is_moving = true
+				ws.deflections = 0
 				ws.timer = 2.0 + math.random() * 2.5
 				ws.yaw = chosen_yaw
 				ws.dir = {x = dir_x, y = 0, z = dir_z}
-				locomotion.safe_set_yaw(self.object, chosen_yaw)
+				self._wall_stuck_timer = 0.0
+				self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
 			else
 				ws.timer = 0.5 + math.random() * 0.8
 				return {moving = false, speed = 0, has_los = false}
@@ -803,8 +849,24 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 		end
 	end
 
+	if ws.timer <= 0 then
+		ws.is_moving = false
+		ws.deflections = 0
+		ws.timer = 2.0 + math.random() * 3.0
+		self._wall_stuck_timer = 0.0
+		self._last_nav_pos = nil
+		self.object:set_velocity({x = 0, y = y_vel, z = 0})
+		return {moving = false, speed = 0, has_los = false}
+	end
+
 	if not self.is_floating and not on_wall_or_ceiling and not in_liquid then
 		local is_wall_colliding, wall_norm = locomotion.has_wall_collision(self, current_pos, dtime)
+		if is_wall_colliding and wall_norm and (wall_norm.x ~= 0 or wall_norm.z ~= 0) then
+			local into_wall = ws.dir.x * wall_norm.x + ws.dir.z * wall_norm.z
+			if into_wall >= -0.05 then
+				is_wall_colliding = false
+			end
+		end
 		local unsafe_step = not safety.is_step_safe(current_pos, ws.dir, wander_abilities)
 		if not unsafe_step then
 			local look_pos = {
@@ -819,12 +881,30 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 		end
 
 		if unsafe_step or is_wall_colliding then
+			if (ws.deflections or 0) >= 2 then
+				ws.is_moving = false
+				ws.deflections = 0
+				ws.timer = 0.8 + math.random() * 0.8
+				self._wall_stuck_timer = 0.0
+				self._last_nav_pos = nil
+				self.object:set_velocity({x = 0, y = y_vel, z = 0})
+				return {moving = false, speed = 0, has_los = false}
+			end
+
 			local cand_dirs
 			if wall_norm and (wall_norm.x ~= 0 or wall_norm.z ~= 0) then
+				local nlen = math.sqrt(wall_norm.x * wall_norm.x + wall_norm.z * wall_norm.z)
+				local nx = wall_norm.x / nlen
+				local nz = wall_norm.z / nlen
+				local t1 = {x = -nz, y = 0, z = nx}
+				local t2 = {x = nz, y = 0, z = -nx}
+				if (ws.dir.x * t2.x + ws.dir.z * t2.z) > (ws.dir.x * t1.x + ws.dir.z * t1.z) then
+					t1, t2 = t2, t1
+				end
 				cand_dirs = {
-					{x = -wall_norm.z, y = 0, z = wall_norm.x},
-					{x = wall_norm.z, y = 0, z = -wall_norm.x},
-					{x = wall_norm.x, y = 0, z = wall_norm.z},
+					t1,
+					t2,
+					{x = nx, y = 0, z = nz},
 				}
 			else
 				cand_dirs = {
@@ -844,18 +924,14 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 						z = current_pos.z + cand.z * 1.25,
 					}
 					local c_look_safe, c_reason = safety.is_step_safe(cand_look, cand, wander_abilities)
-					if c_look_safe or (c_reason ~= "water" and c_reason ~= "hazard") then
+					if c_look_safe or (c_reason ~= "water" and c_reason ~= "cliff" and c_reason ~= "hazard") then
 						ws.dir = cand
 						ws.yaw = core.dir_to_yaw(cand)
-						ws.timer = 2.0 + math.random() * 1.5
+						ws.deflections = (ws.deflections or 0) + 1
+						ws.timer = math.min(math.max(ws.timer, 0.8), 2.0)
 						ws.is_moving = true
-						locomotion.safe_set_yaw(self.object, ws.yaw)
-						self._cur_rot = {x = 0, y = ws.yaw, z = 0}
-						self.object:set_velocity({
-							x = cand.x * speed,
-							y = y_vel,
-							z = cand.z * speed,
-						})
+						self._wall_stuck_timer = 0.0
+						self._last_nav_pos = {x = current_pos.x, y = current_pos.y, z = current_pos.z}
 						deflected = true
 						break
 					end
@@ -864,7 +940,10 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 
 			if not deflected then
 				ws.is_moving = false
+				ws.deflections = 0
 				ws.timer = 0.6 + math.random() * 0.6
+				self._wall_stuck_timer = 0.0
+				self._last_nav_pos = nil
 				self.object:set_velocity({x = 0, y = y_vel, z = 0})
 				return {moving = false, speed = 0, has_los = false}
 			end
@@ -912,17 +991,10 @@ function locomotion.handle_mob_wandering(self, dtime, current_pos, on_wall_or_ce
 			y = move_y_vel,
 			z = ws.dir.z * speed,
 		})
-		locomotion.safe_set_yaw(self.object, ws.yaw)
+		locomotion.apply_smooth_yaw(self, ws.yaw, dtime)
 	end
 
 	mob_memory.record_trail_step(self, current_pos, dtime)
-
-	if ws.timer <= 0 then
-		ws.is_moving = false
-		ws.timer = 2.0 + math.random() * 3.0
-		self.object:set_velocity({x = 0, y = y_vel, z = 0})
-		return {moving = false, speed = 0, has_los = false}
-	end
 
 	return {moving = true, speed = speed, has_los = false}
 end

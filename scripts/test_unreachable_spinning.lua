@@ -372,9 +372,199 @@ assert_eq(blocked_mob._contour_dir, nil, "contour direction oscillation is suppr
 assert_eq(blocked_vel.x, 0, "lateral velocity is zeroed when blocked with unreachable failure")
 assert_eq(blocked_vel.z, 0, "forward velocity is zeroed when blocked with unreachable failure")
 
--- 4. Verify Path Retry Delay is NOT wiped on Collision
+-- Verify Path Retry Delay is NOT wiped on Collision
 assert_near(blocked_mob.path_state.retry_delay, 1.45, 0.01,
 	"path retry delay decrements smoothly by dtime and is not reset to 0 on collision")
+
+-- Verify Flat-Ground Wandering Does Not Trigger Stagnation Ratchet Spin (60 FPS, 20 TPS, and Slow Mobs)
+local function build_flat_arena(min_x, max_x, min_z, max_z)
+	for k in pairs(world_nodes) do
+		world_nodes[k] = nil
+	end
+	_G.x_mob_core.node_cache.clear()
+	for x = min_x, max_x do
+		for z = min_z, max_z do
+			world_nodes[string.format("%d,-1,%d", x, z)] = {name = "default:dirt", walkable = true}
+		end
+	end
+end
+
+local function simulate_flat_wandering(dt, steps, wander_speed, label)
+	build_flat_arena(-5, 5, -2, 15)
+	local pos = {x = 0, y = 0, z = 0}
+	local yaw = 0
+	local rot = {x = 0, y = 0, z = 0}
+	local vel = {x = 0, y = 0, z = 0}
+
+	local wanderer = {
+		name = "x_mobs:fallen_minion",
+		state = "wandering",
+		wander_speed = wander_speed,
+		max_angular_speed = 4.0,
+		abilities = {can_climb = false, can_swim = false},
+		_inherent_abilities = {can_climb = false, can_swim = false},
+		memory = mob_memory.init_memory({}),
+		wander_state = {
+			is_moving = true,
+			timer = 5.0,
+			dir = {x = 0, y = 0, z = 1},
+			yaw = 0,
+			origin = {x = 0, y = 0, z = 0},
+			deflections = 0,
+		},
+		object = {
+			is_valid = function() return true end,
+			get_pos = function() return {x = pos.x, y = pos.y, z = pos.z} end,
+			get_yaw = function() return yaw end,
+			set_yaw = function(_s, y) yaw = y end,
+			get_rotation = function() return rot end,
+			set_rotation = function(_s, r)
+				rot = {x = r.x, y = r.y, z = r.z}
+				yaw = r.y
+			end,
+			get_velocity = function() return {x = vel.x, y = vel.y, z = vel.z} end,
+			set_velocity = function(_s, v) vel = {x = v.x or 0, y = v.y or 0, z = v.z or 0} end,
+			get_acceleration = function() return {x = 0, y = -9.81, z = 0} end,
+			set_acceleration = function() end,
+		},
+	}
+
+	local max_yaw_dev = 0
+	for _ = 1, steps do
+		current_gametime = current_gametime + dt
+		locomotion.handle_mob_wandering(wanderer, dt, pos, false)
+		pos.x = pos.x + vel.x * dt
+		pos.z = pos.z + vel.z * dt
+		if math.abs(yaw) > max_yaw_dev then
+			max_yaw_dev = math.abs(yaw)
+		end
+	end
+
+	assert_eq(wanderer.wander_state.deflections or 0, 0, label .. ": zero false wall deflections on flat ground")
+	assert_near(max_yaw_dev, 0.0, 0.001, label .. ": yaw stays steady without spinning")
+	assert_true(pos.z > wander_speed * dt * steps * 0.9, label .. ": mob advances forward along +Z")
+end
+
+simulate_flat_wandering(1 / 60, 120, 2.0, "60 FPS normal wander")
+simulate_flat_wandering(0.05, 40, 2.0, "20 TPS normal wander")
+simulate_flat_wandering(1 / 60, 120, 0.5, "60 FPS slowed wander")
+
+-- Verify Genuine Obstacle Stagnation Produces Unit Normal, Smooth Rate-Limited Turn, and Capped Deflections
+build_flat_arena(-6, 6, -6, 6)
+local stuck_pos = {x = 0, y = 0, z = 0}
+local stuck_yaw = 0
+local stuck_rot = {x = 0, y = 0, z = 0}
+local stuck_vel = {x = 0, y = 0, z = 2.0}
+
+local stuck_mob = {
+	name = "x_mobs:fallen_minion",
+	state = "wandering",
+	wander_speed = 2.0,
+	max_angular_speed = 4.0,
+	abilities = {can_climb = false, can_swim = false},
+	_inherent_abilities = {can_climb = false, can_swim = false},
+	memory = mob_memory.init_memory({}),
+	wander_state = {
+		is_moving = true,
+		timer = 3.0,
+		dir = {x = 0, y = 0, z = 1},
+		yaw = 0,
+		origin = {x = 0, y = 0, z = 0},
+		deflections = 0,
+	},
+	object = {
+		is_valid = function() return true end,
+		get_pos = function() return {x = stuck_pos.x, y = stuck_pos.y, z = stuck_pos.z} end,
+		get_yaw = function() return stuck_yaw end,
+		set_yaw = function(_s, y) stuck_yaw = y end,
+		get_rotation = function() return stuck_rot end,
+		set_rotation = function(_s, r)
+			stuck_rot = {x = r.x, y = r.y, z = r.z}
+			stuck_yaw = r.y
+		end,
+		get_velocity = function() return {x = stuck_vel.x, y = stuck_vel.y, z = stuck_vel.z} end,
+		set_velocity = function(_s, v) stuck_vel = {x = v.x or 0, y = v.y or 0, z = v.z or 0} end,
+		get_acceleration = function() return {x = 0, y = -9.81, z = 0} end,
+		set_acceleration = function() end,
+	},
+}
+
+-- Verify unit cardinal normal from stagnation detector when pinned while moving +Z
+local hit_pinned = false
+local pinned_norm = nil
+for _ = 1, 10 do
+	local hit, norm = locomotion.has_wall_collision(stuck_mob, stuck_pos, 0.05)
+	if hit then
+		hit_pinned = true
+		pinned_norm = norm
+		break
+	end
+end
+assert_true(hit_pinned, "stagnation detector triggers when mob is physically pinned")
+assert_near(pinned_norm and pinned_norm.x or 99, 0.0, 0.001, "cardinal +Z stagnation normal has zero X component")
+assert_near(pinned_norm and pinned_norm.z or 99, -1.0, 0.001, "cardinal +Z stagnation normal points directly -Z")
+
+-- Simulate pinned mob across 40 frames (2.0s at 20 TPS): yaw step per frame must stay bounded and cap at idle
+stuck_mob._last_nav_pos = nil
+stuck_mob._wall_stuck_timer = 0.0
+local max_frame_yaw_delta = 0
+for _ = 1, 40 do
+	local prev_yaw = stuck_yaw
+	locomotion.handle_mob_wandering(stuck_mob, 0.05, stuck_pos, false)
+	local dyaw = math.abs(stuck_yaw - prev_yaw)
+	if dyaw > math.pi then
+		dyaw = 2 * math.pi - dyaw
+	end
+	if dyaw > max_frame_yaw_delta then
+		max_frame_yaw_delta = dyaw
+	end
+end
+assert_true(max_frame_yaw_delta <= (4.0 * 0.05 + 0.01),
+	"wandering deflection turn rate per frame is bounded by max_angular_speed * dtime")
+assert_false(stuck_mob.wander_state.is_moving,
+	"continuously pinned wandering mob caps deflections and settles into idle instead of spinning forever")
+
+-- Verify Cliff Lookahead Consistency During Wandering Deflection
+build_flat_arena(-4, 1, -4, 1)
+-- Carve a sheer cliff drop for x >= 2 and z >= 2 (deep air below y = -1.. -6)
+local cliff_pos = {x = 0.6, y = 0, z = 0.6}
+local cliff_vel = {x = 0, y = 0, z = 0}
+local cliff_yaw = 0
+local cliff_mob = {
+	name = "x_mobs:fallen_minion",
+	state = "wandering",
+	wander_speed = 2.0,
+	max_angular_speed = 4.0,
+	abilities = {can_climb = false, can_swim = false},
+	_inherent_abilities = {can_climb = false, can_swim = false},
+	memory = mob_memory.init_memory({}),
+	wander_state = {
+		is_moving = true,
+		timer = 3.0,
+		dir = {x = 0, y = 0, z = 1},
+		yaw = 0,
+		origin = {x = 0, y = 0, z = 0},
+		deflections = 0,
+	},
+	object = {
+		is_valid = function() return true end,
+		get_pos = function() return {x = cliff_pos.x, y = cliff_pos.y, z = cliff_pos.z} end,
+		get_yaw = function() return cliff_yaw end,
+		set_yaw = function(_s, y) cliff_yaw = y end,
+		get_rotation = function() return {x = 0, y = cliff_yaw, z = 0} end,
+		set_rotation = function(_s, r) cliff_yaw = r.y end,
+		get_velocity = function() return {x = cliff_vel.x, y = cliff_vel.y, z = cliff_vel.z} end,
+		set_velocity = function(_s, v) cliff_vel = {x = v.x or 0, y = v.y or 0, z = v.z or 0} end,
+		get_acceleration = function() return {x = 0, y = -9.81, z = 0} end,
+		set_acceleration = function() end,
+	},
+}
+
+-- Moving +Z toward z=2 cliff at {0.6, 0, 0.6}: candidate +X ({1, 0, 0}) also faces x=2 cliff at 1.25m lookahead
+-- Deflection must reject +X cliff lookahead and pick safe -X ({-1, 0, 0}) immediately without oscillating
+locomotion.handle_mob_wandering(cliff_mob, 0.05, cliff_pos, false)
+assert_true(cliff_mob.wander_state.dir.x < -0.5,
+	"cliff deflection rejects cliff-facing +X candidate at lookahead and selects safe -X direction")
 
 print("==================================================")
 print(string.format("  Test Summary: %d / %d Passed (100.0%%)", tests_passed, tests_total))

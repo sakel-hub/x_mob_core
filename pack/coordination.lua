@@ -233,8 +233,7 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 				z = to_leader.z * r_speed,
 			})
 			local yaw = core.dir_to_yaw(to_leader)
-			self.object:set_yaw(yaw)
-			self._cur_rot = {x = 0, y = yaw, z = 0}
+			motor.locomotion.apply_smooth_yaw(self, yaw, dt)
 		else
 			-- Path to leader is blocked by wall or obstacle: request A* path
 			self.path_state.timer = (self.path_state.timer or 0) + dt
@@ -256,10 +255,18 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 			-- Deflect laterally along wall instead of pushing directly into it
 			local cand_dirs
 			if wall_norm and (wall_norm.x ~= 0 or wall_norm.z ~= 0) then
+				local nlen = math.sqrt(wall_norm.x * wall_norm.x + wall_norm.z * wall_norm.z)
+				local nx = wall_norm.x / nlen
+				local nz = wall_norm.z / nlen
+				local t1 = {x = -nz, y = 0, z = nx}
+				local t2 = {x = nz, y = 0, z = -nx}
+				if (to_leader.x * t2.x + to_leader.z * t2.z) > (to_leader.x * t1.x + to_leader.z * t1.z) then
+					t1, t2 = t2, t1
+				end
 				cand_dirs = {
-					{x = -wall_norm.z, y = 0, z = wall_norm.x},
-					{x = wall_norm.z, y = 0, z = -wall_norm.x},
-					{x = wall_norm.x, y = 0, z = wall_norm.z},
+					t1,
+					t2,
+					{x = nx, y = 0, z = nz},
 				}
 			else
 				cand_dirs = {
@@ -279,8 +286,7 @@ function coordination.step_regroup(self, dtime, move_anim, speed_mult)
 						z = cand.z * (r_speed * 0.75),
 					})
 					local yaw = core.dir_to_yaw(cand)
-					self.object:set_yaw(yaw)
-					self._cur_rot = {x = 0, y = yaw, z = 0}
+					motor.locomotion.apply_smooth_yaw(self, yaw, dt)
 					deflected = true
 					break
 				end
