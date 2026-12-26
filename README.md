@@ -360,6 +360,8 @@ npm run test:perf
 
 ### Benchmark Summary (Extreme Surge: 150 Mobs, 60 Concurrent Players)
 
+> **Note:** These benchmarks are **simulated / synthetic tests** running in a standalone Lua harness that simulates real Luanti multiplayer game scenarios (entity density, concurrency scaling, obstacle mazes, and distance LOD) rather than live production server captures. Real-world server results may vary depending on hardware, world complexity, and other installed mods.
+
 | Metric | Mobs Redo API (`mobs_redo`) | Creatura (`creatura`) | X Mob Core (`x_mob_core`) | Advantage / Improvement |
 |:---|:---|:---|:---|:---|
 | **Average Step Latency** | `1713.7 µs/tick` | `1005.4 µs/tick` | **`560.6 µs/tick`** | **3.06x faster** than Mobs Redo, **1.79x faster** than Creatura |
